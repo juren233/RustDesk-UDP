@@ -106,5 +106,7 @@ fn main() {
     if target_os == "android" {
         build_android_ifaddrs();
     }
+    #[cfg(all(windows, feature = "embed-sciter"))]
+    println!("cargo:rerun-if-changed=sciter.dll");
     println!("cargo:rerun-if-changed=build.rs");
 }

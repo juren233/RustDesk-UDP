@@ -42,36 +42,13 @@ jobs:
           python res/inline-sciter.py
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
-      - name: Build Windows client with inline UI
+      - name: Download and verify official Sciter for embedding
         shell: pwsh
         run: |
           Set-Location $env:GITHUB_WORKSPACE
-          cargo build --locked --release --bin rustdesk --features inline
+          & curl.exe --fail --location --retry 5 --retry-delay 5 --retry-all-errors --output sciter.dll https://raw.githubusercontent.com/c-smile/sciter-sdk/master/bin.win/x64/sciter.dll
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-
-      - name: Run UDP-LAN tests on Windows
-        shell: pwsh
-        run: |
-          Set-Location $env:GITHUB_WORKSPACE
-          cargo test --locked --release --lib --features inline udp_lan -- --test-threads=1
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-
-      - name: Upload compiled Windows executable
-        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
-        with:
-          name: rustdesk-udp-lan-windows-executable
-          path: target/release/rustdesk.exe
-          if-no-files-found: error
-
-      - name: Package with verified official Sciter
-        shell: pwsh
-        run: |
-          Set-Location $env:GITHUB_WORKSPACE
-          New-Item -ItemType Directory -Force -Path package | Out-Null
-          Copy-Item target\release\rustdesk.exe package\rustdesk.exe
-          & curl.exe --fail --location --retry 5 --retry-delay 5 --retry-all-errors --output package\sciter.dll https://raw.githubusercontent.com/c-smile/sciter-sdk/master/bin.win/x64/sciter.dll
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          $bytes = [System.IO.File]::ReadAllBytes((Resolve-Path package\sciter.dll))
+          $bytes = [System.IO.File]::ReadAllBytes((Resolve-Path sciter.dll))
           if ($bytes.Length -ne 8296448) { throw "Sciter size mismatch: $($bytes.Length)" }
           $prefix = [System.Text.Encoding]::ASCII.GetBytes("blob $($bytes.Length)$([char]0)")
           $content = [System.Byte[]]::new($prefix.Length + $bytes.Length)
@@ -80,13 +57,40 @@ jobs:
           $sha1 = [System.Security.Cryptography.SHA1]::Create()
           try { $blob = [System.BitConverter]::ToString($sha1.ComputeHash($content)).Replace('-', '').ToLowerInvariant() } finally { $sha1.Dispose() }
           if ($blob -ne '3b902808344a5fcdb467a918b97087ba75a466f6') { throw "Sciter blob SHA mismatch: $blob" }
-          & .\package\rustdesk.exe --version
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          Compress-Archive -Path package\* -DestinationPath rustdesk-udp-lan-manual-windows-x86_64-test.zip -Force
+          $sha256 = (Get-FileHash -Algorithm SHA256 sciter.dll).Hash.ToLowerInvariant()
+          if ($sha256 -ne '4d97528e157c55ef1fabe9e37a9697116ab66660d7da6163f90a3a7abf80dd56') { throw "Sciter SHA-256 mismatch: $sha256" }
 
-      - name: Upload Windows test package
+      - name: Build single-file Windows client
+        shell: pwsh
+        run: |
+          Set-Location $env:GITHUB_WORKSPACE
+          cargo build --locked --release --bin rustdesk --features embed-sciter
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Run UDP-LAN and embedded-Sciter tests on Windows
+        shell: pwsh
+        run: |
+          Set-Location $env:GITHUB_WORKSPACE
+          cargo test --locked --release --lib --features embed-sciter udp_lan -- --test-threads=1
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cargo test --locked --release --lib --features embed-sciter embedded_sciter -- --test-threads=1
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Verify portable executable without an adjacent DLL
+        shell: pwsh
+        run: |
+          $smoke = Join-Path $env:RUNNER_TEMP 'rustdesk-single-exe-smoke'
+          New-Item -ItemType Directory -Force -Path $smoke | Out-Null
+          Copy-Item $env:GITHUB_WORKSPACE\target\release\rustdesk.exe $smoke\rustdesk.exe
+          if (Test-Path $smoke\sciter.dll) { throw 'Smoke directory unexpectedly contains sciter.dll' }
+          & $smoke\rustdesk.exe --version
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $hash = (Get-FileHash -Algorithm SHA256 $smoke\rustdesk.exe).Hash.ToLowerInvariant()
+          Write-Output "Single-file executable SHA-256: $hash"
+
+      - name: Upload single-file Windows executable
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
         with:
-          name: rustdesk-udp-lan-manual-windows-x86_64-test
-          path: rustdesk-udp-lan-manual-windows-x86_64-test.zip
+          name: rustdesk-udp-lan-windows-single-exe
+          path: target/release/rustdesk.exe
           if-no-files-found: error

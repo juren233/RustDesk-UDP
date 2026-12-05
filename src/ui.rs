@@ -16,6 +16,166 @@ use hbb_common::{
 use crate::ui_session_interface::Session;
 use crate::{common::get_app_name, ipc, ui_interface::*};
 
+#[cfg(all(windows, feature = "embed-sciter"))]
+mod embedded_sciter {
+    use sha2::{Digest, Sha256};
+    use std::{
+        fs,
+        io::Write,
+        path::{Path, PathBuf},
+        process,
+        sync::atomic::{AtomicU64, Ordering},
+        time::{SystemTime, UNIX_EPOCH},
+    };
+
+    const SCITER_DLL: &[u8] = include_bytes!(concat!(env!("CARGO_MANIFEST_DIR"), "/sciter.dll"));
+    static TEMP_COUNTER: AtomicU64 = AtomicU64::new(0);
+
+    fn digest(data: &[u8]) -> String {
+        hex::encode(Sha256::digest(data))
+    }
+
+    fn file_matches(path: &Path, expected: &str) -> bool {
+        fs::read(path)
+            .map(|data| digest(&data) == expected)
+            .unwrap_or(false)
+    }
+
+    /// Store the embedded runtime under a content-addressed per-user cache. A temporary file in
+    /// the same directory makes publication atomic; a concurrent starter can safely win the rename.
+    fn ensure_cached(base: &Path, bytes: &[u8]) -> Result<PathBuf, String> {
+        let expected = digest(bytes);
+        let directory = base.join(&expected);
+        fs::create_dir_all(&directory)
+            .map_err(|e| format!("create Sciter cache {}: {e}", directory.display()))?;
+        let destination = directory.join("sciter.dll");
+        if file_matches(&destination, &expected) {
+            return Ok(destination);
+        }
+        if destination.exists() {
+            fs::remove_file(&destination).map_err(|e| {
+                format!(
+                    "remove invalid cached Sciter runtime {}: {e}",
+                    destination.display()
+                )
+            })?;
+        }
+
+        let nonce = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_err(|e| format!("read system time: {e}"))?
+            .as_nanos();
+        let counter = TEMP_COUNTER.fetch_add(1, Ordering::Relaxed);
+        let temporary = directory.join(format!(".sciter-{}-{nonce}-{counter}.tmp", process::id()));
+        let result = (|| {
+            let mut file = fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&temporary)
+                .map_err(|e| format!("create {}: {e}", temporary.display()))?;
+            file.write_all(bytes)
+                .map_err(|e| format!("write {}: {e}", temporary.display()))?;
+            file.sync_all()
+                .map_err(|e| format!("flush {}: {e}", temporary.display()))?;
+            drop(file);
+            if !file_matches(&temporary, &expected) {
+                return Err(format!(
+                    "embedded Sciter hash mismatch after writing {}",
+                    temporary.display()
+                ));
+            }
+            match fs::rename(&temporary, &destination) {
+                Ok(()) => {}
+                Err(_) if file_matches(&destination, &expected) => {
+                    // Another process completed the same installation first.
+                    let _ = fs::remove_file(&temporary);
+                }
+                Err(e) => {
+                    return Err(format!(
+                        "publish Sciter runtime {}: {e}",
+                        destination.display()
+                    ))
+                }
+            }
+            if file_matches(&destination, &expected) {
+                Ok(())
+            } else {
+                Err(format!(
+                    "cached Sciter runtime failed final verification: {}",
+                    destination.display()
+                ))
+            }
+        })();
+        if result.is_err() {
+            let _ = fs::remove_file(&temporary);
+        }
+        result.map(|_| destination)
+    }
+
+    pub fn load() -> Result<PathBuf, String> {
+        let root = std::env::var_os("LOCALAPPDATA")
+            .map(PathBuf::from)
+            .unwrap_or_else(std::env::temp_dir);
+        let path = ensure_cached(
+            &root.join("RustDesk-UDP").join("sciter-runtime"),
+            SCITER_DLL,
+        )?;
+        let text = path
+            .to_str()
+            .ok_or_else(|| format!("Sciter path is not valid UTF-8: {}", path.display()))?;
+        sciter::set_library(text)
+            .map_err(|e| format!("load embedded Sciter runtime {}: {e}", path.display()))?;
+        Ok(path)
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        fn unique_root(label: &str) -> PathBuf {
+            let nonce = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos();
+            std::env::temp_dir().join(format!(
+                "rustdesk-embedded-sciter-{label}-{}-{nonce}",
+                process::id()
+            ))
+        }
+
+        #[test]
+        fn cache_reuses_and_repairs_tampered_content() {
+            let root = unique_root("repair");
+            let path = ensure_cached(&root, b"test runtime").unwrap();
+            assert_eq!(fs::read(&path).unwrap(), b"test runtime");
+            fs::write(&path, b"tampered").unwrap();
+            let repaired = ensure_cached(&root, b"test runtime").unwrap();
+            assert_eq!(path, repaired);
+            assert_eq!(fs::read(repaired).unwrap(), b"test runtime");
+            fs::remove_dir_all(root).unwrap();
+        }
+
+        #[test]
+        fn cache_separates_different_runtime_versions() {
+            let root = unique_root("versions");
+            let first = ensure_cached(&root, b"runtime one").unwrap();
+            let second = ensure_cached(&root, b"runtime two").unwrap();
+            assert_ne!(first, second);
+            assert_eq!(fs::read(first).unwrap(), b"runtime one");
+            assert_eq!(fs::read(second).unwrap(), b"runtime two");
+            fs::remove_dir_all(root).unwrap();
+        }
+
+        #[test]
+        fn embedded_official_library_loads_from_cache() {
+            let path = load().unwrap();
+            assert!(file_matches(&path, &digest(SCITER_DLL)));
+            // Force the permanent API load after set_library's load/unload validation.
+            assert!(sciter::version_num() > 0);
+        }
+    }
+}
+
 mod cm;
 #[cfg(feature = "inline")]
 pub mod inline;
@@ -59,7 +219,15 @@ pub fn start(args: &mut [String]) {
         }
         sciter::set_library(&so_path).ok();
     }
-    #[cfg(windows)]
+    #[cfg(all(windows, feature = "embed-sciter"))]
+    if let Err(err) = embedded_sciter::load() {
+        log::error!("Embedded Sciter initialization failed: {err}");
+        crate::platform::windows::message_box(&format!(
+            "Embedded Sciter initialization failed:\n{err}!"
+        ));
+        return;
+    }
+    #[cfg(all(windows, not(feature = "embed-sciter")))]
     // Check if there is a sciter.dll nearby.
     if let Ok(exe) = std::env::current_exe() {
         if let Some(parent) = exe.parent() {
