@@ -4,7 +4,13 @@ on:
   workflow_dispatch:
   push:
     branches: [main]
-    paths: [.github/workflows/windows-udp-lan.yml]
+    paths:
+      - .github/workflows/windows-udp-lan.yml
+      - src/udp_lan.rs
+      - src/client.rs
+      - src/ui.rs
+      - Cargo.toml
+      - build.rs
 
 jobs:
   build:

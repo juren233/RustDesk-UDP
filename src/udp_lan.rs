@@ -32,8 +32,8 @@ const PROBE_INTERVAL: Duration = Duration::from_millis(150);
 
 /// Environment-only switches for the serverless prototype. Keeping them out of the persistent
 /// RustDesk configuration prevents a test binary from silently changing the installed app's
-/// direct-access policy. Both peers bind the same local UDP port; the listener's peer setting is
-/// the controller's address, while the controller simply enables this mode for an IP connection.
+/// direct-access policy. The controlled side binds the fixed manual port; its listener learns the
+/// controller's address and ephemeral source port from the first valid probe.
 pub const MANUAL_ENABLE_ENV: &str = "RUSTDESK_UDP_LAN_DIRECT";
 pub const MANUAL_LISTEN_ENV: &str = "RUSTDESK_UDP_LAN_DIRECT_LISTEN";
 pub const MANUAL_PORT_ENV: &str = "RUSTDESK_UDP_LAN_DIRECT_PORT";
@@ -228,7 +228,11 @@ pub async fn accept_passive() -> ResultType<(crate::kcp_stream::KcpStream, Strea
 pub async fn connect_manual(
     target: SocketAddr,
 ) -> ResultType<(crate::kcp_stream::KcpStream, Stream, SocketAddr)> {
-    let socket = Arc::new(UdpSocket::bind((Ipv4Addr::UNSPECIFIED, manual_port())).await?);
+    // A controller may also have the modified direct-access listener enabled locally. Binding
+    // the fixed listening port here would then fail before sending the first probe, producing a
+    // TCP-only fallback and no traffic at the peer. Passive direct connections do not need a
+    // fixed source port: the controlled side learns this ephemeral address from RUL1.
+    let socket = Arc::new(UdpSocket::bind((Ipv4Addr::UNSPECIFIED, 0)).await?);
     let wait = Duration::from_millis(config::CONNECT_TIMEOUT as _);
     connect_with_socket(socket, target, manual_session(), wait).await
 }
