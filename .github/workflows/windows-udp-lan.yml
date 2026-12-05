@@ -2,6 +2,9 @@ name: Build Windows UDP-LAN test client
 
 on:
   workflow_dispatch:
+  push:
+    branches: [main]
+    paths: [.github/workflows/windows-udp-lan.yml]
 
 jobs:
   build:
@@ -46,14 +49,29 @@ jobs:
           cargo test --locked --release --lib udp_lan -- --test-threads=1
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
+      - name: Upload compiled Windows executable
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
+        with:
+          name: rustdesk-udp-lan-windows-executable
+          path: target/release/rustdesk.exe
+          if-no-files-found: error
+
       - name: Package with verified official Sciter
         shell: pwsh
         run: |
           Set-Location $env:GITHUB_WORKSPACE
           New-Item -ItemType Directory -Force -Path package | Out-Null
           Copy-Item target\release\rustdesk.exe package\rustdesk.exe
-          Invoke-WebRequest -Uri https://raw.githubusercontent.com/c-smile/sciter-sdk/master/bin.win/x64/sciter.dll -OutFile package\sciter.dll
-          $blob = (& git hash-object package\sciter.dll).Trim()
+          & curl.exe --fail --location --retry 5 --retry-delay 5 --retry-all-errors --output package\sciter.dll https://raw.githubusercontent.com/c-smile/sciter-sdk/master/bin.win/x64/sciter.dll
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $bytes = [System.IO.File]::ReadAllBytes((Resolve-Path package\sciter.dll))
+          if ($bytes.Length -ne 8296448) { throw "Sciter size mismatch: $($bytes.Length)" }
+          $prefix = [System.Text.Encoding]::ASCII.GetBytes("blob $($bytes.Length)$([char]0)")
+          $content = [System.Byte[]]::new($prefix.Length + $bytes.Length)
+          [System.Array]::Copy($prefix, 0, $content, 0, $prefix.Length)
+          [System.Array]::Copy($bytes, 0, $content, $prefix.Length, $bytes.Length)
+          $sha1 = [System.Security.Cryptography.SHA1]::Create()
+          try { $blob = [System.BitConverter]::ToString($sha1.ComputeHash($content)).Replace('-', '').ToLowerInvariant() } finally { $sha1.Dispose() }
           if ($blob -ne '3b902808344a5fcdb467a918b97087ba75a466f6') { throw "Sciter blob SHA mismatch: $blob" }
           & .\package\rustdesk.exe --version
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
