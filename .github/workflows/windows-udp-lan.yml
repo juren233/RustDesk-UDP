@@ -1,0 +1,67 @@
+name: Build Windows UDP-LAN test client
+
+on:
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: windows-latest
+    env:
+      VCPKG_ROOT: C:\vcpkg
+      VCPKG_BINARY_SOURCES: clear
+      LIBCLANG_PATH: C:\Program Files\LLVM\bin
+    steps:
+      - name: Checkout source snapshot
+        uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5
+
+      - name: Setup vcpkg
+        uses: lukka/run-vcpkg@b1a0dd252f06b9e25b3c022a9a03bd7a427fb6a2
+        with:
+          vcpkgDirectory: C:\vcpkg
+          vcpkgGitCommitId: 9e593bb18ea69cc5095e012465dcd675a822ed0d
+
+      - name: Install codec dependencies
+        shell: pwsh
+        run: |
+          Set-Location $env:RUNNER_TEMP
+          & C:\vcpkg\vcpkg.exe install libvpx libyuv opus aom --triplet x64-windows-static --x-install-root=C:\vcpkg\installed
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Install Rust
+        uses: dtolnay/rust-toolchain@e97e2d8cc328f1b50210efc529dca0028893a2d9
+        with:
+          toolchain: 1.75.0
+
+      - name: Build Windows client
+        shell: pwsh
+        run: |
+          Set-Location $env:GITHUB_WORKSPACE
+          cargo build --locked --release --bin rustdesk
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Run UDP-LAN tests on Windows
+        shell: pwsh
+        run: |
+          Set-Location $env:GITHUB_WORKSPACE
+          cargo test --locked --release --lib udp_lan -- --test-threads=1
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Package with verified official Sciter
+        shell: pwsh
+        run: |
+          Set-Location $env:GITHUB_WORKSPACE
+          New-Item -ItemType Directory -Force -Path package | Out-Null
+          Copy-Item target\release\rustdesk.exe package\rustdesk.exe
+          Invoke-WebRequest -Uri https://raw.githubusercontent.com/c-smile/sciter-sdk/master/bin.win/x64/sciter.dll -OutFile package\sciter.dll
+          $blob = (& git hash-object package\sciter.dll).Trim()
+          if ($blob -ne '3b902808344a5fcdb467a918b97087ba75a466f6') { throw "Sciter blob SHA mismatch: $blob" }
+          & .\package\rustdesk.exe --version
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          Compress-Archive -Path package\* -DestinationPath rustdesk-udp-lan-manual-windows-x86_64-test.zip -Force
+
+      - name: Upload Windows test package
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
+        with:
+          name: rustdesk-udp-lan-manual-windows-x86_64-test
+          path: rustdesk-udp-lan-manual-windows-x86_64-test.zip
+          if-no-files-found: error
